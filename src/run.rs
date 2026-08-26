@@ -71,12 +71,20 @@ const IO_URING_BUFFER_POOL_SIZE: u16 = 64;
 /// ample headroom for WireGuard-sized packets.
 const IO_URING_BUFFER_LEN: usize = 8192;
 
-/// Build the `ProactorBuilder` used by every worker runtime, with the
-/// io_uring tuning above. Kernel-gated features (`single_issuer`, 6.0+;
+/// Build the `ProactorBuilder` used by every runtime (main + workers), with
+/// the io_uring tuning above. Kernel-gated features (`single_issuer`, 6.0+;
 /// `defer_taskrun`, 6.1+) are enabled only when the running kernel supports
 /// them -- setting them on an older kernel would make `io_uring_setup`
 /// fail and the whole runtime fall back to polling.
-fn configured_proactor() -> compio::driver::ProactorBuilder {
+///
+/// With `force_poll` (the `--poll` CLI flag) the polling (epoll/kqueue)
+/// backend is used instead of io_uring. Linux kernels since 6.5 count
+/// threads parked in `io_uring_enter` as iowait (LWN, "The trouble with
+/// iowait", 2024-09), so `top`/LuCI show ~100% iowait even while an io_uring
+/// relay sits idle; on always-on low-power devices (OpenWrt routers) the
+/// polling backend also avoids the multishot provided-buffer churn and is
+/// measurably cheaper per packet.
+pub(crate) fn configured_proactor(force_poll: bool) -> compio::driver::ProactorBuilder {
     let mut builder = compio::driver::Proactor::builder();
     builder
         .capacity(IO_URING_CAPACITY)
@@ -84,7 +92,7 @@ fn configured_proactor() -> compio::driver::ProactorBuilder {
         .buffer_pool_size(std::num::NonZeroU16::new(IO_URING_BUFFER_POOL_SIZE).expect("nonzero"))
         .buffer_pool_buffer_len(IO_URING_BUFFER_LEN);
     #[cfg(target_os = "linux")]
-    {
+    if !force_poll {
         let (major, minor) = linux_kernel_version();
         if (major, minor) >= (6, 1) {
             // `defer_taskrun` (6.1+) requires `single_issuer` (6.0+); both
@@ -94,6 +102,9 @@ fn configured_proactor() -> compio::driver::ProactorBuilder {
         } else if (major, minor) >= (6, 0) {
             builder.single_issuer(true);
         }
+    }
+    if force_poll {
+        builder.driver_type(compio::driver::DriverType::Poll);
     }
     builder
 }
@@ -116,7 +127,7 @@ fn linux_kernel_version() -> (u32, u32) {
 /// worker body that holds one across an await is not `Send`, so it must
 /// never cross a thread boundary. A runtime failure is logged; the thread
 /// then exits silently.
-fn spawn_worker_thread<F, Fut>(make_body: F)
+fn spawn_worker_thread<F, Fut>(make_body: F, force_poll: bool)
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + 'static,
@@ -126,7 +137,7 @@ where
         .spawn(move || {
             let body = make_body();
             match compio::runtime::Runtime::builder()
-                .with_proactor(configured_proactor())
+                .with_proactor(configured_proactor(force_poll))
                 .build()
             {
                 Ok(rt) => rt.block_on(body),
@@ -1238,6 +1249,7 @@ async fn run_tcp_client(
     forward: SocketAddr,
     timeout_duration: Duration,
     key: Key,
+    force_poll: bool,
 ) -> Result<()> {
     info!("Listening on UDP: {listen}");
 
@@ -1246,7 +1258,8 @@ async fn run_tcp_client(
     // its own thread with its own compio runtime (thread-per-core).
     for _ in 0..get_cpus_num() {
         let key = key.clone();
-        spawn_worker_thread(move || async move {
+        spawn_worker_thread(
+            move || async move {
             let listen_socket = match new_reuseport_udp_socket(listen) {
                 Ok(v) => Arc::new(v),
                 Err(e) => {
@@ -1357,7 +1370,9 @@ async fn run_tcp_client(
                     .await;
                 }
             }
-        });
+        },
+            force_poll,
+        );
     }
 
     signal::ctrl_c().await?;
@@ -1546,12 +1561,14 @@ async fn run_tcp_server(
     forward: SocketAddr,
     timeout_duration: Duration,
     key: Key,
+    force_poll: bool,
 ) -> Result<()> {
     info!("Listening on TCP: {listen}");
 
     for _ in 0..get_cpus_num() {
         let key = key.clone();
-        spawn_worker_thread(move || async move {
+        spawn_worker_thread(
+            move || async move {
             let listener = match new_reuseport_tcp_listener(listen) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1594,7 +1611,9 @@ async fn run_tcp_server(
                 })
                 .detach();
             }
-        });
+        },
+            force_poll,
+        );
     }
 
     signal::ctrl_c().await?;
@@ -1606,11 +1625,12 @@ async fn run_tcp_forwarder(args: ForwarderArgs, is_client: bool) -> Result<()> {
     let forward = args.forward.expect("forward checked by run_dispatch");
     let timeout_duration = Duration::from_secs(args.timeout);
     let key = Key::new(args.key);
+    let force_poll = args.poll;
 
     if is_client {
-        run_tcp_client(listen, forward, timeout_duration, key).await
+        run_tcp_client(listen, forward, timeout_duration, key, force_poll).await
     } else {
-        run_tcp_server(listen, forward, timeout_duration, key).await
+        run_tcp_server(listen, forward, timeout_duration, key, force_poll).await
     }
 }
 
@@ -1935,6 +1955,7 @@ async fn run_forwarder(args: ForwarderArgs, is_client: bool) -> Result<()> {
     let key = Key::new(args.key);
     let timeout_duration = Duration::from_secs(args.timeout);
     let forward_addr = args.forward.expect("forward checked by run_dispatch");
+    let force_poll = args.poll;
 
     // NOTE: each worker binds its own SO_REUSEPORT listener and keeps its
     // own session table. This relies on the kernel steering all packets of
@@ -1943,7 +1964,8 @@ async fn run_forwarder(args: ForwarderArgs, is_client: bool) -> Result<()> {
     // sessions are never split across workers.
     for _ in 0..get_cpus_num() {
         let key = key.clone();
-        spawn_worker_thread(move || async move {
+        spawn_worker_thread(
+            move || async move {
             let listen_socket = match new_reuseport_udp_socket(listen) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1994,7 +2016,9 @@ async fn run_forwarder(args: ForwarderArgs, is_client: bool) -> Result<()> {
                 timeout_duration,
             )
             .await;
-        });
+        },
+            force_poll,
+        );
     }
 
     signal::ctrl_c().await?;
@@ -3371,7 +3395,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn io_uring_runtime() -> Option<compio::runtime::Runtime> {
         let rt = compio::runtime::Runtime::builder()
-            .with_proactor(configured_proactor())
+            .with_proactor(configured_proactor(false))
             .build()
             .expect("runtime");
         rt.driver_type().is_iouring().then_some(rt)

@@ -116,6 +116,16 @@ pub struct ForwarderArgs {
     #[arg(long, default_value_t = false)]
     pub kernel: bool,
 
+    /// Use the polling async backend (epoll on Linux, kqueue elsewhere)
+    /// instead of io_uring. Linux kernels since 6.5 count threads parked in
+    /// `io_uring_enter` as iowait (LWN, "The trouble with iowait", 2024-09),
+    /// so `top`/LuCI show ~100% iowait even while an io_uring relay sits
+    /// idle. On always-on low-power devices (OpenWrt routers) the polling
+    /// backend also avoids the multishot provided-buffer churn and is
+    /// measurably cheaper per packet.
+    #[arg(long, default_value_t = false)]
+    pub poll: bool,
+
     /// Use the TCP transport mode instead of the plain UDP proxy.
     /// The network between the two manglers runs over TCP connections
     /// (useful where UDP is throttled or filtered): the client connects to
@@ -142,17 +152,25 @@ pub struct ForwarderArgs {
     pub iface: Option<String>,
 }
 
-#[compio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     env_logger::init();
 
     let cli = Cli::parse();
+    let force_poll = match &cli.command {
+        Commands::Server(args) | Commands::Client(args) => args.poll,
+        Commands::GenerateKey => false,
+    };
+    let rt = compio::runtime::Runtime::builder()
+        .with_proactor(run::configured_proactor(force_poll))
+        .build()?;
 
-    match cli.command {
-        Commands::GenerateKey => run::generate_key(),
-        Commands::Server(args) => run::run_dispatch(args, false).await,
-        Commands::Client(args) => run::run_dispatch(args, true).await,
-    }
+    rt.block_on(async move {
+        match cli.command {
+            Commands::GenerateKey => run::generate_key(),
+            Commands::Server(args) => run::run_dispatch(args, false).await,
+            Commands::Client(args) => run::run_dispatch(args, true).await,
+        }
+    })
 }
 
 #[cfg(test)]
